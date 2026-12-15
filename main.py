@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Deny Everything: a golden retriever, an exploded sofa cushion, no regrets.
 
-Draws one 1024x1024 editorial cartoon with Pillow at 3x and downsamples
-for confident, smooth outlines. Deterministic, no network, no text.
+Draws one 1024x1024 editorial cartoon with a small pure-stdlib rasterizer
+(math/os/zlib/struct only -- no third-party packages) at 2x supersample,
+then box-downsamples. Deterministic, no network, no text.
 """
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
-
-S = 3  # supersample factor; all coordinates below are in 1024-space
+S = 2  # supersample factor; all coordinates below are in 1024-space
 W = 1024
+DW = W * S  # device width/height
 
 INK = (38, 34, 28)
 WALL = (246, 231, 199)
@@ -32,10 +34,6 @@ FLUFF = (255, 255, 255)
 FLUFF_SHADE = (219, 231, 233)
 PINK = (226, 138, 128)
 NOSE = (52, 36, 30)
-
-
-def sc(points):
-    return [(x * S, y * S) for x, y in points]
 
 
 def smooth(points, closed=True, steps=14):
@@ -63,42 +61,231 @@ def smooth(points, closed=True, steps=14):
     return out
 
 
+class Raster:
+    """RGB bytearray framebuffer with scanline fills (device pixels)."""
+
+    def __init__(self, w, h, bg):
+        self.w = w
+        self.h = h
+        self.fb = bytearray(bytes(bg) * (w * h))
+
+    def span(self, y, x0, x1, color):
+        """Fill pixels [x0, x1) on row y with an RGB(A) color."""
+        if y < 0 or y >= self.h:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 > self.w:
+            x1 = self.w
+        if x1 <= x0:
+            return
+        fb = self.fb
+        base = (y * self.w + x0) * 3
+        n = x1 - x0
+        if len(color) == 4 and color[3] < 255:
+            a = color[3]
+            ia = 255 - a
+            r, g, b = color[0] * a, color[1] * a, color[2] * a
+            for i in range(base, base + n * 3, 3):
+                fb[i] = (r + fb[i] * ia) // 255
+                fb[i + 1] = (g + fb[i + 1] * ia) // 255
+                fb[i + 2] = (b + fb[i + 2] * ia) // 255
+        else:
+            fb[base:base + n * 3] = bytes(color[:3]) * n
+
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(int(y0), int(y1)):
+            self.span(y, int(x0), int(x1), color)
+
+    def polygon(self, pts, color):
+        """Even-odd scanline polygon fill (also fills rings given as
+        outer-loop + inner-loop point lists)."""
+        # Build edge buckets: start row -> [x_at_start, dx_per_row, end_row]
+        buckets = {}
+        n = len(pts)
+        for i in range(n):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % n]
+            if y0 == y1:
+                continue
+            if y0 > y1:
+                x0, y0, x1, y1 = x1, y1, x0, y0
+            # rows whose centre yc=y+0.5 lies in [y0, y1)
+            ya = int(math.ceil(y0 - 0.5))
+            yb = int(math.ceil(y1 - 0.5))  # exclusive
+            if yb <= 0 or ya >= self.h:
+                continue
+            slope = (x1 - x0) / (y1 - y0)
+            x_at = x0 + slope * (max(ya, 0) + 0.5 - y0)
+            buckets.setdefault(max(ya, 0), []).append(
+                [x_at, slope, min(yb, self.h)])
+        active = []
+        if not buckets:
+            return
+        for y in range(min(buckets), self.h):
+            if y in buckets:
+                active.extend(buckets[y])
+            active = [e for e in active if y < e[2]]
+            if not active and y > max(buckets):
+                break
+            if len(active) >= 2:
+                xs = sorted(e[0] for e in active)
+                for i in range(0, len(xs) - 1, 2):
+                    self.span(y, int(math.ceil(xs[i] - 0.5)),
+                              int(math.ceil(xs[i + 1] - 0.5)), color)
+            for e in active:
+                e[0] += e[1]
+
+    def ellipse(self, box, color):
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        if rx <= 0 or ry <= 0:
+            return
+        ya = max(0, int(math.ceil(cy - ry - 0.5)))
+        yb = min(self.h, int(math.ceil(cy + ry - 0.5)))
+        for y in range(ya, yb):
+            t = (y + 0.5 - cy) / ry
+            if t <= -1 or t >= 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self.span(y, int(math.ceil(cx - dx - 0.5)),
+                      int(math.ceil(cx + dx - 0.5)), color)
+
+    def circle(self, cx, cy, r, color):
+        self.ellipse((cx - r, cy - r, cx + r, cy + r), color)
+
+    def thick_line(self, pts, width, color, closed=False):
+        """Thick polyline: offset-strip polygon + round caps/joints."""
+        half = width / 2
+        if closed:
+            # Segment quads + a circle at every vertex: robust at the
+            # concave corners of closed outlines.
+            n = len(pts)
+            for i in range(n):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % n]
+                dx, dy = x1 - x0, y1 - y0
+                ln = math.hypot(dx, dy)
+                if ln == 0:
+                    continue
+                nx, ny = -dy / ln * half, dx / ln * half
+                self.polygon([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                              (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], color)
+                self.circle(x0, y0, half, color)
+            return
+        # Open: one offset strip with clamped miters.
+        left, right = [], []
+        n = len(pts)
+        for i in range(n):
+            if i == 0:
+                dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+            elif i == n - 1:
+                dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+            else:
+                dx, dy = pts[i + 1][0] - pts[i - 1][0], \
+                    pts[i + 1][1] - pts[i - 1][1]
+            ln = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / ln, dx / ln
+            # Miter scale vs. the incoming segment normal, clamped.
+            scale = half
+            if 0 < i < n - 1:
+                sx, sy = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+                sl = math.hypot(sx, sy) or 1.0
+                dot = abs(nx * (-sy / sl) + ny * (sx / sl))
+                if dot > 0.35:
+                    scale = min(half / dot, half * 2.2)
+            left.append((pts[i][0] + nx * scale, pts[i][1] + ny * scale))
+            right.append((pts[i][0] - nx * scale, pts[i][1] - ny * scale))
+        self.polygon(left + right[::-1], color)
+        self.circle(pts[0][0], pts[0][1], half, color)
+        self.circle(pts[-1][0], pts[-1][1], half, color)
+
+
+def ellipse_points(box, steps=72):
+    x0, y0, x1, y1 = box
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+    return [(cx + rx * math.cos(i / steps * 2 * math.pi),
+             cy + ry * math.sin(i / steps * 2 * math.pi))
+            for i in range(steps)]
+
+
+def rrect_points(box, radius, steps=10):
+    x0, y0, x1, y1 = box
+    r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+    pts = []
+    for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                       (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+        for i in range(steps + 1):
+            a = math.radians(a0 + i / steps * 90)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return pts
+
+
 class Canvas:
+    """Drawing API in 1024-space, rasterized at S x supersample."""
+
     def __init__(self):
-        self.img = Image.new("RGB", (W * S, W * S), WALL)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.r = Raster(DW, DW, WALL)
+
+    @staticmethod
+    def _pts(points):
+        return [(x * S, y * S) for x, y in points]
+
+    @staticmethod
+    def _box(box):
+        return [v * S for v in box]
+
+    def rect(self, box, fill):
+        b = self._box(box)
+        self.r.rect(b[0], b[1], b[2], b[3], fill)
 
     def poly(self, points, fill, outline=INK, width=7, smooth_it=True):
         pts = smooth(points) if smooth_it else points
-        self.d.polygon(sc(pts), fill=fill)
+        if fill is not None:
+            self.r.polygon(self._pts(pts), fill)
         if outline and width:
-            self.d.line(sc(pts + [pts[0]]), fill=outline, width=width * S,
-                        joint="curve")
+            self.r.thick_line(self._pts(pts), width * S, outline,
+                              closed=True)
 
     def ellipse(self, box, fill, outline=INK, width=7):
-        b = [v * S for v in box]
-        self.d.ellipse(b, fill=fill)
+        b = self._box(box)
+        if fill is not None:
+            self.r.ellipse(b, fill)
         if outline and width:
-            self.d.ellipse(b, outline=outline, width=width * S)
+            w = width * S
+            inner = [b[0] + w, b[1] + w, b[2] - w, b[3] - w]
+            self.r.polygon(ellipse_points(b) + ellipse_points(inner),
+                           outline)
 
     def rrect(self, box, radius, fill, outline=INK, width=7):
-        b = [v * S for v in box]
-        self.d.rounded_rectangle(b, radius=radius * S, fill=fill)
+        b = self._box(box)
+        if fill is not None:
+            self.r.polygon(rrect_points(b, radius * S), fill)
         if outline and width:
-            self.d.rounded_rectangle(b, radius=radius * S, outline=outline,
-                                     width=width * S)
+            w = width * S
+            inner = [b[0] + w, b[1] + w, b[2] - w, b[3] - w]
+            self.r.polygon(rrect_points(b, radius * S)
+                           + rrect_points(inner, max(radius * S - w, 1)),
+                           outline)
 
     def line(self, points, fill=INK, width=7, smooth_it=True):
         pts = smooth(points, closed=False) if smooth_it else points
-        self.d.line(sc(pts), fill=fill, width=width * S, joint="curve")
-        r = width * S / 2
-        for x, y in (pts[0], pts[-1]):
-            self.d.ellipse([x * S - r, y * S - r, x * S + r, y * S + r],
-                           fill=fill)
+        self.r.thick_line(self._pts(pts), width * S, fill)
 
     def arc(self, box, start, end, fill=INK, width=6):
-        self.d.arc([v * S for v in box], start, end, fill=fill,
-                   width=width * S)
+        # Angles in degrees from 3 o'clock, clockwise (screen coords).
+        b = self._box(box)
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        rx, ry = (b[2] - b[0]) / 2, (b[3] - b[1]) / 2
+        sweep = (end - start) % 360
+        steps = max(8, int(sweep / 3))
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start + sweep * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.r.thick_line(pts, width * S, fill)
 
     def blob(self, cx, cy, r, fill=FLUFF, outline=INK, width=5, seed=0,
              squash=0.82):
@@ -111,10 +298,11 @@ class Canvas:
             rr = r * (1 + 0.09 * math.sin(lobes * a + phase)
                       + 0.05 * math.sin(3 * a + phase * 2))
             pts.append((cx + rr * math.cos(a), cy + rr * squash * math.sin(a)))
-        self.d.polygon(sc(pts), fill=fill)
+        if fill is not None:
+            self.r.polygon(self._pts(pts), fill)
         if outline and width:
-            self.d.line(sc(pts + [pts[0]]), fill=outline, width=width * S,
-                        joint="curve")
+            self.r.thick_line(self._pts(pts), width * S, outline,
+                              closed=True)
 
     def fluff_pile(self, cx, cy, r, seed=0):
         """A drift of stuffing: shaded base blob, white top, inner curls."""
@@ -127,10 +315,9 @@ class Canvas:
 
 
 def draw_room(c):
-    d = c.d
     # wall + floor
-    d.rectangle([0, 0, W * S, W * S], fill=WALL)
-    d.rectangle([0, 792 * S, W * S, W * S], fill=FLOOR)
+    c.rect([0, 0, W, W], WALL)
+    c.rect([0, 792, W, W], FLOOR)
     c.line([(0, 792), (W, 792)], width=7, smooth_it=False)
     for x in range(-200, 1200, 190):  # floor boards, gentle perspective
         c.line([(x, 1024), (x + 90, 792)], fill=FLOOR_DARK, width=4,
@@ -138,25 +325,33 @@ def draw_room(c):
     c.line([(0, 878), (W, 878)], fill=FLOOR_DARK, width=4, smooth_it=False)
     c.line([(0, 952), (W, 952)], fill=FLOOR_DARK, width=4, smooth_it=False)
     # skirting
-    d.rectangle([0, 756 * S, W * S, 792 * S], fill=WALL_SHADE)
+    c.rect([0, 756, W, 792], WALL_SHADE)
     c.line([(0, 756), (W, 756)], width=5, smooth_it=False)
 
-    # crooked picture frame, knocked askew by the blast (no text, a hill)
-    frame = Image.new("RGBA", (340 * S, 270 * S), (0, 0, 0, 0))
-    fd = ImageDraw.Draw(frame)
-    fd.rounded_rectangle([6 * S, 6 * S, 334 * S, 264 * S], radius=10 * S,
-                         fill=(122, 82, 48), outline=INK, width=7 * S)
-    fd.rectangle([34 * S, 34 * S, 306 * S, 236 * S], fill=(190, 222, 226),
-                  outline=INK, width=5 * S)
-    fd.ellipse([222 * S, 56 * S, 282 * S, 116 * S], fill=(246, 196, 84),
-               outline=INK, width=5 * S)
+    # crooked picture frame, knocked askew by the blast (no text, a hill).
+    # Drawn directly through a 9-degree counter-clockwise rotation of the
+    # frame's local 340x270 coordinates about its centre.
+    cos9 = math.cos(math.radians(9))
+    sin9 = math.sin(math.radians(9))
+
+    def xf(points):
+        out = []
+        for lx, ly in points:
+            dx, dy = lx - 170, ly - 135
+            out.append((242 + dx * cos9 + dy * sin9,
+                        210 - dx * sin9 + dy * cos9))
+        return out
+
+    c.poly(xf(rrect_points([6, 6, 334, 264], 10)), (122, 82, 48),
+           width=7, smooth_it=False)
+    c.poly(xf([(34, 34), (306, 34), (306, 236), (34, 236)]),
+           (190, 222, 226), width=5, smooth_it=False)
+    c.poly(xf(ellipse_points([222, 56, 282, 116], steps=48)),
+           (246, 196, 84), width=5, smooth_it=False)
     hill = smooth([(34, 236), (90, 150), (160, 196), (230, 138), (306, 210),
                    (306, 236)])
-    fd.polygon(sc(hill), fill=(96, 156, 110))
-    fd.line(sc(hill), fill=INK, width=5 * S, joint="curve")
-    frame = frame.rotate(9, resample=Image.BICUBIC, expand=True)
-    c.img.paste(frame, (58 * S, 52 * S), frame)
-    c.d = ImageDraw.Draw(c.img, "RGBA")
+    c.poly(xf(hill), (96, 156, 110), outline=None, smooth_it=False)
+    c.line(xf(hill), width=5, smooth_it=False)
 
     # small round frame on the right, also crooked the other way
     c.ellipse([806, 84, 936, 214], fill=(122, 82, 48), width=7)
@@ -388,6 +583,43 @@ def draw_fluff_everywhere(c):
                       fill=FLUFF_SHADE, width=3)
 
 
+def downsample(fb):
+    """Box-downsample the 2x framebuffer to 1024x1024 RGB bytes."""
+    out = bytearray(W * W * 3)
+    stride = DW * 3
+    for y in range(W):
+        a = y * 2 * stride
+        b = a + stride
+        o = y * W * 3
+        for x in range(W):
+            i = a + x * 6
+            j = b + x * 6
+            out[o] = (fb[i] + fb[i + 3] + fb[j] + fb[j + 3] + 2) >> 2
+            out[o + 1] = (fb[i + 1] + fb[i + 4] + fb[j + 1] + fb[j + 4]
+                          + 2) >> 2
+            out[o + 2] = (fb[i + 2] + fb[i + 5] + fb[j + 2] + fb[j + 5]
+                          + 2) >> 2
+            o += 3
+    return bytes(out)
+
+
+def encode_png(rgb):
+    raw = bytearray()
+    row = W * 3
+    for y in range(W):
+        raw.append(0)  # filter: none
+        raw += rgb[y * row:(y + 1) * row]
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", W, W, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
 def main():
     c = Canvas()
     draw_room(c)
@@ -396,10 +628,24 @@ def main():
     draw_spring(c)
     draw_dog(c)
     draw_fluff_everywhere(c)
-    img = c.img.resize((W, W), Image.LANCZOS)
-    out = os.environ.get("OUTPUT_PATH", "/output/entry.png")
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    img.save(out, "PNG", optimize=True)
+    png = encode_png(downsample(c.r.fb))
+    out = os.environ.get("OUTPUT_PATH")
+    if not out:
+        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+        out = os.path.join(out_dir, "entry.png") if out_dir \
+            else "/output/entry.png"
+    parent = os.path.dirname(out)
+    if parent and not os.path.isdir(parent):
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            pass  # e.g. root-owned /output mount: writing will surface it
+    with open(out, "wb") as f:
+        f.write(png)
+    try:
+        os.chmod(out, 0o644)
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

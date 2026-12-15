@@ -20,6 +20,8 @@ universal "who, me?" gesture, tail wagging.
 python3 -P -s main.py
 ```
 
-Writes a 1024x1024 PNG to `/output/entry.png`. Pure Pillow, drawn at 3x
-and downsampled for smooth, confident outlines. Deterministic, no
-network, no text anywhere in the picture.
+Writes a 1024x1024 PNG to `/output/entry.png` (or `$MAKEFUN_OUTPUT_DIR/entry.png`
+when that variable is set). Pure stdlib Python — a small built-in
+scanline rasterizer drawn at 2x and downsampled for smooth, confident
+outlines, with the PNG encoded by hand. No third-party packages.
+Deterministic, no network, no text anywhere in the picture.
